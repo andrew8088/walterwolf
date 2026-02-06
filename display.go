@@ -23,6 +23,10 @@ func PrintIterationHeader(w io.Writer, iteration, maxIterations int) {
 	fmt.Fprintf(w, "── Iteration %d/%d ──\n", iteration, maxIterations)
 }
 
+func PrintFinalReportHeader(w io.Writer) {
+	fmt.Fprintln(w, "── Final Review ──")
+}
+
 func PrintReviewStart(w io.Writer) {
 	fmt.Fprintln(w, "  Reviewing code...")
 }
@@ -53,7 +57,7 @@ func PrintFixDone(w io.Writer) {
 }
 
 func PrintReportOnly(w io.Writer, result *ReviewResult) {
-	fmt.Fprintln(w, "\n── Final Report (issues remain after 5 iterations) ──")
+	fmt.Fprintf(w, "\n── Final Report (issues remain after %d iterations) ──\n", MaxIterations)
 	for _, issue := range result.Issues {
 		loc := issue.File
 		if issue.Line > 0 {

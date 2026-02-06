@@ -5,11 +5,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
 	runOnce := flag.Bool("run-once", false, "Run exactly one iteration (review + fix), no confirmation pass")
 	dryRun := flag.Bool("dry-run", false, "Review only, never fix")
+	jsonOutput := flag.Bool("json", false, "Output NDJSON progress events")
 	flag.Parse()
 
 	dir, err := os.Getwd()
@@ -28,18 +31,26 @@ func main() {
 	prompt := ReviewPrompt(cfg)
 	w := os.Stdout
 
-	PrintBanner(w)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	result := RunLoop(context.Background(), LoopOptions{
+	if !*jsonOutput {
+		PrintBanner(w)
+	}
+
+	result := RunLoop(ctx, LoopOptions{
 		Dir:      dir,
 		Prompt:   prompt,
 		Executor: executor,
 		Output:   w,
 		RunOnce:  *runOnce,
 		DryRun:   *dryRun,
+		JSON:     *jsonOutput,
 	})
 
-	PrintDone(w)
+	if !*jsonOutput {
+		PrintDone(w)
+	}
 
 	if result.Error != nil {
 		os.Exit(1)

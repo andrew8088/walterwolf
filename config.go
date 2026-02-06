@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -29,6 +30,9 @@ func LoadConfig(dir string) (Config, error) {
 
 	if err := toml.Unmarshal(data, &cfg); err != nil {
 		return cfg, err
+	}
+	if cfg.Command != "" && cfg.Prompt != "" {
+		fmt.Fprintf(os.Stderr, "Warning: both 'command' and 'prompt' are set in %s; 'prompt' is ignored when 'command' is set\n", configFileName)
 	}
 	return cfg, nil
 }

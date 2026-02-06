@@ -41,7 +41,7 @@ func ParseClaudeReviewOutput(data []byte) (*ReviewResult, error) {
 	if envelope.IsError {
 		return nil, fmt.Errorf("claude returned error: %s", envelope.Result)
 	}
-	if len(envelope.StructuredOutput) == 0 {
+	if len(envelope.StructuredOutput) == 0 || string(envelope.StructuredOutput) == "null" {
 		return nil, fmt.Errorf("claude response has no structured_output field")
 	}
 

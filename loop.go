@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
+	"os"
 )
 
 const (
 	MaxIterations          = 5
 	ConsecutiveCleanNeeded = 2
+	// TotalPasses is MaxIterations plus the final report-only review pass.
+	TotalPasses = MaxIterations + 1
 )
 
 type LoopOptions struct {
@@ -17,6 +22,7 @@ type LoopOptions struct {
 	Output   io.Writer
 	RunOnce  bool
 	DryRun   bool
+	JSON     bool
 }
 
 type LoopResult struct {
@@ -26,41 +32,179 @@ type LoopResult struct {
 	Error           error
 }
 
-func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
-	w := opts.Output
-	consecutiveClean := 0
-	iteration := 0
-	var lastResult *ReviewResult
+// emitEvent writes a JSON-encoded event to the errWriter. Both marshaling errors
+// (e.g., non-serializable values) and write errors (e.g., broken pipe) are captured
+// in the errWriter so callers can check ew.writeErr() at strategic points.
+func emitEvent(ew *errWriter, event map[string]interface{}) {
+	if ew.err != nil {
+		return
+	}
+	if err := json.NewEncoder(ew).Encode(event); err != nil {
+		ew.err = err
+	}
+}
 
+// errWriter wraps an io.Writer and captures the first write error encountered.
+// Subsequent writes after an error are no-ops. This allows callers to check for
+// write failures at strategic points rather than after every individual write.
+type errWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (ew *errWriter) Write(p []byte) (int, error) {
+	if ew.err != nil {
+		return 0, ew.err
+	}
+	n, err := ew.w.Write(p)
+	if err != nil {
+		ew.err = err
+	}
+	return n, err
+}
+
+// writeErr returns the first write error encountered, wrapped with context.
+func (ew *errWriter) writeErr() error {
+	if ew.err != nil {
+		return fmt.Errorf("writing output: %w", ew.err)
+	}
+	return nil
+}
+
+func issueCounts(r *ReviewResult) map[string]int {
+	counts := r.CountByLevel()
+	// Ensure all four levels are present so the JSON is predictable.
+	for _, lvl := range []string{LevelCritical, LevelSerious, LevelMinor, LevelInfo} {
+		if _, ok := counts[lvl]; !ok {
+			counts[lvl] = 0
+		}
+	}
+	return counts
+}
+
+// loopState holds shared state for the review-fix loop, eliminating duplicated
+// output logic between RunLoop and runOnce.
+type loopState struct {
+	ew   *errWriter
+	w    io.Writer
+	opts LoopOptions
+}
+
+// emitReviewStart emits the review_start event or prints the iteration header.
+func (ls *loopState) emitReviewStart(iteration, max int) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{"type": "review_start", "iteration": iteration, "max": max})
+	} else {
+		PrintIterationHeader(ls.w, iteration, max)
+		PrintReviewStart(ls.w)
+	}
+}
+
+// emitReviewError emits an error event or prints an error message.
+func (ls *loopState) emitReviewError(iteration int, err error) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{"type": "error", "iteration": iteration, "message": err.Error()})
+	} else {
+		PrintError(ls.w, err.Error())
+	}
+}
+
+// emitReviewDone emits the review_done event or prints the review result.
+func (ls *loopState) emitReviewDone(iteration int, result *ReviewResult, clean bool) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{
+			"type":      "review_done",
+			"iteration": iteration,
+			"issues":    issueCounts(result),
+			"summary":   result.Summary,
+			"clean":     clean,
+		})
+	} else {
+		PrintReviewResult(ls.w, result)
+	}
+}
+
+// emitDone emits the done event (JSON mode only).
+func (ls *loopState) emitDone(clean bool, iterations int) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{"type": "done", "clean": clean, "iterations": iterations})
+	}
+}
+
+// emitFixStart emits the fix_start event or prints the fix start message.
+func (ls *loopState) emitFixStart(iteration, count int) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{"type": "fix_start", "iteration": iteration, "count": count})
+	} else {
+		PrintFixStart(ls.w, count)
+	}
+}
+
+// emitFixDone emits the fix_done event or prints the fix done message.
+func (ls *loopState) emitFixDone(iteration int) {
+	if ls.opts.JSON {
+		emitEvent(ls.ew, map[string]interface{}{"type": "fix_done", "iteration": iteration})
+	} else {
+		PrintFixDone(ls.w)
+	}
+}
+
+func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 	if opts.RunOnce {
 		return runOnce(ctx, opts)
 	}
 
+	ew := &errWriter{w: opts.Output}
+	ls := &loopState{ew: ew, w: ew, opts: opts}
+	consecutiveClean := 0
+	iteration := 0
+	var lastResult *ReviewResult
+
 	for iteration < MaxIterations {
+		// Exit promptly on context cancellation to avoid launching a CLI
+		// invocation that will just fail.
+		if ctx.Err() != nil {
+			return LoopResult{TotalIterations: iteration, Error: ctx.Err()}
+		}
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: iteration, Error: err}
+		}
 		iteration++
-		PrintIterationHeader(w, iteration, MaxIterations)
-		PrintReviewStart(w)
+
+		ls.emitReviewStart(iteration, TotalPasses)
 
 		result, err := opts.Executor.Review(ctx, opts.Dir, opts.Prompt)
 		if err != nil {
-			PrintError(w, err.Error())
+			ls.emitReviewError(iteration, err)
 			return LoopResult{TotalIterations: iteration, Error: err}
 		}
 		lastResult = result
 
-		PrintReviewResult(w, result)
+		clean := result.IsClean()
+		ls.emitReviewDone(iteration, result, clean)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: iteration, Error: err}
+		}
 
-		if result.IsClean() {
+		if clean {
 			consecutiveClean++
 			if consecutiveClean >= ConsecutiveCleanNeeded {
-				PrintCleanReview(w, true)
+				if !opts.JSON {
+					PrintCleanReview(ls.w, true)
+				}
+				ls.emitDone(true, iteration)
+				if err := ew.writeErr(); err != nil {
+					return LoopResult{TotalIterations: iteration, Error: err}
+				}
 				return LoopResult{
 					TotalIterations: iteration,
 					FinalResult:     result,
 					Clean:           true,
 				}
 			}
-			PrintCleanReview(w, false)
+			if !opts.JSON {
+				PrintCleanReview(ls.w, false)
+			}
 			continue
 		}
 
@@ -68,34 +212,75 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 		consecutiveClean = 0
 
 		if opts.DryRun {
-			PrintDryRunSkip(w)
+			if !opts.JSON {
+				PrintDryRunSkip(ls.w)
+			}
 			continue
 		}
 
 		// Fix critical and serious issues
 		cs := result.CriticalAndSerious()
-		PrintFixStart(w, len(cs))
+		if len(cs) == 0 {
+			// Only minor/info issues remain — treat as clean since there is
+			// nothing actionable to fix, avoiding wasted iterations.
+			consecutiveClean++
+			if consecutiveClean >= ConsecutiveCleanNeeded {
+				if !opts.JSON {
+					PrintCleanReview(ls.w, true)
+				}
+				ls.emitDone(true, iteration)
+				if err := ew.writeErr(); err != nil {
+					return LoopResult{TotalIterations: iteration, Error: err}
+				}
+				return LoopResult{
+					TotalIterations: iteration,
+					FinalResult:     result,
+					Clean:           true,
+				}
+			}
+			continue
+		}
+
+		ls.emitFixStart(iteration, len(cs))
+
 		if err := opts.Executor.Fix(ctx, opts.Dir, cs); err != nil {
-			PrintError(w, err.Error())
+			ls.emitReviewError(iteration, err)
 			return LoopResult{TotalIterations: iteration, Error: err}
 		}
-		PrintFixDone(w)
+
+		ls.emitFixDone(iteration)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: iteration, Error: err}
+		}
 	}
 
-	// Exhausted iterations: 6th report-only pass
+	// Exhausted iterations: final report-only pass
+	if ctx.Err() != nil {
+		return LoopResult{TotalIterations: iteration, Error: ctx.Err()}
+	}
+	if err := ew.writeErr(); err != nil {
+		return LoopResult{TotalIterations: iteration, Error: err}
+	}
 	iteration++
-	PrintIterationHeader(w, iteration, iteration)
-	PrintReviewStart(w)
+
+	ls.emitReviewStart(iteration, TotalPasses)
 
 	result, err := opts.Executor.Review(ctx, opts.Dir, opts.Prompt)
 	if err != nil {
-		PrintError(w, err.Error())
+		ls.emitReviewError(iteration, err)
 		return LoopResult{TotalIterations: iteration, Error: err}
 	}
 	lastResult = result
 
 	if result.IsClean() {
-		PrintCleanReview(w, true)
+		if !opts.JSON {
+			PrintCleanReview(ls.w, true)
+		}
+		ls.emitReviewDone(iteration, result, true)
+		ls.emitDone(true, iteration)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: iteration, Error: err}
+		}
 		return LoopResult{
 			TotalIterations: iteration,
 			FinalResult:     result,
@@ -103,7 +288,14 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 		}
 	}
 
-	PrintReportOnly(w, result)
+	ls.emitReviewDone(iteration, result, false)
+	ls.emitDone(false, iteration)
+	if !opts.JSON {
+		PrintReportOnly(ls.w, result)
+	}
+	if err := ew.writeErr(); err != nil {
+		return LoopResult{TotalIterations: iteration, Error: err}
+	}
 	return LoopResult{
 		TotalIterations: iteration,
 		FinalResult:     lastResult,
@@ -111,21 +303,31 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 	}
 }
 
+// runOnce performs a single review-fix pass using the shared loopState helpers,
+// avoiding duplication of the output and error-handling logic in RunLoop.
 func runOnce(ctx context.Context, opts LoopOptions) LoopResult {
-	w := opts.Output
-	PrintIterationHeader(w, 1, 1)
-	PrintReviewStart(w)
+	ew := &errWriter{w: opts.Output}
+	ls := &loopState{ew: ew, w: ew, opts: opts}
+
+	ls.emitReviewStart(1, 1)
 
 	result, err := opts.Executor.Review(ctx, opts.Dir, opts.Prompt)
 	if err != nil {
-		PrintError(w, err.Error())
+		ls.emitReviewError(1, err)
 		return LoopResult{TotalIterations: 1, Error: err}
 	}
 
-	PrintReviewResult(w, result)
+	clean := result.IsClean()
+	ls.emitReviewDone(1, result, clean)
 
-	if result.IsClean() {
-		PrintCleanReview(w, true)
+	if clean {
+		if !opts.JSON {
+			PrintCleanReview(ls.w, true)
+		}
+		ls.emitDone(true, 1)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: 1, Error: err}
+		}
 		return LoopResult{
 			TotalIterations: 1,
 			FinalResult:     result,
@@ -134,7 +336,13 @@ func runOnce(ctx context.Context, opts LoopOptions) LoopResult {
 	}
 
 	if opts.DryRun {
-		PrintDryRunSkip(w)
+		if !opts.JSON {
+			PrintDryRunSkip(ls.w)
+		}
+		ls.emitDone(false, 1)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: 1, Error: err}
+		}
 		return LoopResult{
 			TotalIterations: 1,
 			FinalResult:     result,
@@ -143,13 +351,31 @@ func runOnce(ctx context.Context, opts LoopOptions) LoopResult {
 	}
 
 	cs := result.CriticalAndSerious()
-	PrintFixStart(w, len(cs))
+	if len(cs) == 0 {
+		fmt.Fprintf(os.Stderr, "Warning: review found issues but none matched critical/serious levels; no fixes will be attempted\n")
+		ls.emitDone(false, 1)
+		if err := ew.writeErr(); err != nil {
+			return LoopResult{TotalIterations: 1, Error: err}
+		}
+		return LoopResult{
+			TotalIterations: 1,
+			FinalResult:     result,
+			Clean:           false,
+		}
+	}
+
+	ls.emitFixStart(1, len(cs))
+
 	if err := opts.Executor.Fix(ctx, opts.Dir, cs); err != nil {
-		PrintError(w, err.Error())
+		ls.emitReviewError(1, err)
 		return LoopResult{TotalIterations: 1, Error: err}
 	}
-	PrintFixDone(w)
 
+	ls.emitFixDone(1)
+	ls.emitDone(false, 1)
+	if err := ew.writeErr(); err != nil {
+		return LoopResult{TotalIterations: 1, Error: err}
+	}
 	return LoopResult{
 		TotalIterations: 1,
 		FinalResult:     result,
