@@ -1,0 +1,57 @@
+config.go
+  de038082e2925fe1 1-34
+executor_test.go
+  de038082e2925fe1 1-46
+loop_test.go
+  de038082e2925fe1 1-317
+display.go
+  de038082e2925fe1 1-78
+review.go
+  de038082e2925fe1 1-91
+display_test.go
+  de038082e2925fe1 1-114
+config_test.go
+  de038082e2925fe1 1-90
+main.go
+  de038082e2925fe1 3-5,7-8,11-49
+  efe6a6016009510c 1-2,6,9-10,50
+loop.go
+  de038082e2925fe1 1-158
+executor.go
+  de038082e2925fe1 1-112
+review_test.go
+  de038082e2925fe1 1-186
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.0.42",
+  "base_commit_sha": "9f403c5a74f5120261aca81b135435110477310b",
+  "prompts": {
+    "de038082e2925fe1": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "415e28db-9a3e-49e5-95cb-547d42cd6144",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "Greggory Caines <gregg@caines.ca>",
+      "messages": [],
+      "total_additions": 1272,
+      "total_deletions": 8,
+      "accepted_lines": 1270,
+      "overriden_lines": 0
+    },
+    "efe6a6016009510c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "201a96d2-7fe5-4b62-a63e-f46962516d3e",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "Greggory Caines <gregg@caines.ca>",
+      "messages": [],
+      "total_additions": 12,
+      "total_deletions": 0,
+      "accepted_lines": 6,
+      "overriden_lines": 0
+    }
+  }
+}
