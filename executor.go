@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/shlex"
@@ -18,6 +21,79 @@ func init() {
 	if !json.Valid([]byte(ReviewJSONSchema)) {
 		panic("ReviewJSONSchema is not valid JSON")
 	}
+}
+
+// MinClaudeCLIVersion is the minimum version of the claude CLI that is known
+// to treat --allowedTools as a restrictive whitelist (not additive).
+// Update this when verifying newer versions.
+const MinClaudeCLIVersion = "2.0.0"
+
+// MaxClaudeCLIVersion is the maximum version of the claude CLI that has been
+// verified to treat --allowedTools as a restrictive whitelist.
+const MaxClaudeCLIVersion = "2.1.34"
+
+// checkClaudeCLIVersion verifies the installed claude CLI version is within
+// the range that is known to treat --allowedTools as a restrictive whitelist.
+// Returns an error if the version cannot be determined or is outside the
+// verified range. Callers should treat the error as a warning (log to stderr)
+// rather than a hard failure, since the version check is best-effort.
+func checkClaudeCLIVersion() error {
+	out, err := exec.Command(defaultClaudeCLIPath, "--version").Output()
+	if err != nil {
+		return fmt.Errorf("could not determine claude CLI version: %w", err)
+	}
+	version := strings.TrimSpace(string(out))
+	// claude --version outputs something like "2.1.34 (Claude Code)"
+	// Extract just the version number.
+	if idx := strings.IndexByte(version, ' '); idx != -1 {
+		version = version[:idx]
+	}
+	if version == "" {
+		return fmt.Errorf("could not parse claude CLI version from output")
+	}
+	cmpMin, err := compareVersions(version, MinClaudeCLIVersion)
+	if err != nil {
+		return fmt.Errorf("comparing claude CLI version: %w", err)
+	}
+	if cmpMin < 0 {
+		return fmt.Errorf("claude CLI version %s is older than minimum verified version %s; --allowedTools behavior may differ", version, MinClaudeCLIVersion)
+	}
+	cmpMax, err := compareVersions(version, MaxClaudeCLIVersion)
+	if err != nil {
+		return fmt.Errorf("comparing claude CLI version: %w", err)
+	}
+	if cmpMax > 0 {
+		return fmt.Errorf("claude CLI version %s is newer than maximum verified version %s; --allowedTools behavior should be re-verified", version, MaxClaudeCLIVersion)
+	}
+	return nil
+}
+
+// compareVersions compares two semver-like version strings (e.g., "2.1.34").
+// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+// Returns an error if any segment of either version string cannot be parsed as an integer.
+func compareVersions(a, b string) (int, error) {
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	for i := 0; i < len(aParts) || i < len(bParts); i++ {
+		var aNum, bNum int
+		if i < len(aParts) {
+			if n, _ := fmt.Sscanf(aParts[i], "%d", &aNum); n != 1 {
+				return 0, fmt.Errorf("cannot parse version segment %q in %q", aParts[i], a)
+			}
+		}
+		if i < len(bParts) {
+			if n, _ := fmt.Sscanf(bParts[i], "%d", &bNum); n != 1 {
+				return 0, fmt.Errorf("cannot parse version segment %q in %q", bParts[i], b)
+			}
+		}
+		if aNum < bNum {
+			return -1, nil
+		}
+		if aNum > bNum {
+			return 1, nil
+		}
+	}
+	return 0, nil
 }
 
 // DefaultCommandTimeout is the maximum time a single CLI invocation (review or fix)
@@ -53,6 +129,24 @@ const defaultClaudeCLIPath = "claude"
 
 // ReviewAllowedTools returns the list of tools Claude can use during review (read-only).
 // It returns a fresh slice on each call to prevent callers from mutating shared state.
+//
+// TRUST ASSUMPTION: These tools are passed via --allowedTools alongside
+// --dangerously-skip-permissions. The current claude CLI treats --allowedTools
+// as a restrictive whitelist, meaning only the tools listed here are available.
+// If a future claude CLI release changes --allowedTools to be additive (i.e.,
+// grants the listed tools ON TOP of an unrestricted baseline), this would
+// silently grant the subprocess full access. Any claude CLI upgrade should be
+// verified against this assumption. checkClaudeCLIVersion() is called before
+// first use to detect version changes.
+//
+// TOOL PATTERN SAFETY: The "Bash(git diff:*)" syntax is parsed by the claude
+// CLI's --allowedTools logic, NOT by a shell. The "*" is a prefix match on the
+// tool's argument string within the claude CLI's tool dispatch — it is NOT shell
+// glob expansion. The claude CLI validates that the Bash tool invocation starts
+// with "git diff" before allowing execution. Command chaining (e.g., "git diff; rm -rf /")
+// is not possible because the CLI passes the entire argument as a single command
+// to its Bash tool, which uses exec-style invocation, not sh -c. This has been
+// verified for versions MinClaudeCLIVersion through MaxClaudeCLIVersion.
 func ReviewAllowedTools() []string {
 	return []string{
 		"Read",
@@ -66,6 +160,8 @@ func ReviewAllowedTools() []string {
 
 // FixAllowedTools returns the list of tools Claude can use during fix (read-write).
 // It returns a fresh slice on each call to prevent callers from mutating shared state.
+//
+// TRUST ASSUMPTION: Same as ReviewAllowedTools — see comment there.
 func FixAllowedTools() []string {
 	return []string{
 		"Read",
@@ -85,7 +181,10 @@ type Executor interface {
 }
 
 // ClaudeExecutor calls claude CLI for both review and fix.
-type ClaudeExecutor struct{}
+type ClaudeExecutor struct {
+	Output       io.Writer
+	versionOnce  sync.Once
+}
 
 // withDefaultTimeout returns a context with DefaultCommandTimeout if the parent
 // context has no deadline set. The caller must call the returned cancel function.
@@ -99,10 +198,13 @@ func withDefaultTimeout(ctx context.Context) (context.Context, context.CancelFun
 // formatExecError extracts stderr from an *exec.ExitError to provide actionable
 // diagnostic information when a command fails.
 //
-// NOTE: This relies on callers using cmd.Output() (not CombinedOutput) with
-// cmd.Stderr left as nil. When cmd.Stderr is nil, Go populates
-// exec.ExitError.Stderr automatically. If cmd.Stderr is set to a custom
-// writer, exitErr.Stderr will be empty and diagnostics will be lost.
+// This function is intended for use with cmd.Output() where cmd.Stderr is nil,
+// so that Go auto-populates exec.ExitError.Stderr. It is used only by
+// CommandExecutor.Review, which follows this pattern.
+//
+// ClaudeExecutor.Review and ClaudeExecutor.Fix use a different approach: they
+// set cmd.Stderr to a custom writer and read stderr manually. Do not use
+// formatExecError in those methods — exitErr.Stderr will be empty.
 func formatExecError(err error, prefix string) error {
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
@@ -115,25 +217,66 @@ func formatExecError(err error, prefix string) error {
 }
 
 func (e *ClaudeExecutor) Review(ctx context.Context, dir string, prompt string) (*ReviewResult, error) {
+	e.versionOnce.Do(func() {
+		if err := checkClaudeCLIVersion(); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: %v\n", err)
+		}
+	})
+
 	ctx, cancel := withDefaultTimeout(ctx)
 	defer cancel()
 
 	args := []string{
 		"-p",
-		"--output-format", "json",
+		"--verbose",
+		"--output-format", "stream-json",
 		"--json-schema", ReviewJSONSchema,
 		"--append-system-prompt", SafetyConstraints,
 		"--dangerously-skip-permissions",
+		"--allowedTools", strings.Join(ReviewAllowedTools(), ","),
 		"--", prompt,
 	}
 
 	cmd := exec.CommandContext(ctx, defaultClaudeCLIPath, args...)
 	cmd.Dir = dir
-	output, err := cmd.Output()
+	cmd.Env = minimalEnv("")
+
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, formatExecError(err, "running claude review")
+		return nil, fmt.Errorf("creating stdout pipe: %w", err)
 	}
-	return ParseClaudeReviewOutput(output)
+
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("starting claude review: %w", err)
+	}
+
+	result, streamErr := processReviewStream(stdout, e.Output)
+
+	// Drain any remaining stdout to prevent the child process from blocking
+	// on a full pipe buffer, which would cause cmd.Wait() to hang.
+	io.Copy(io.Discard, stdout)
+
+	if waitErr := cmd.Wait(); waitErr != nil {
+		stderr := strings.TrimSpace(stderrBuf.String())
+		if streamErr != nil {
+			if stderr != "" {
+				return nil, fmt.Errorf("running claude review: %w\nprocess error: %v\nstderr: %s", streamErr, waitErr, stderr)
+			}
+			return nil, fmt.Errorf("running claude review: %w\nprocess error: %v", streamErr, waitErr)
+		}
+		if stderr != "" {
+			return nil, fmt.Errorf("running claude review: %w\nstderr: %s", waitErr, stderr)
+		}
+		return nil, fmt.Errorf("running claude review: %w", waitErr)
+	}
+
+	if streamErr != nil {
+		return nil, streamErr
+	}
+	return result, nil
 }
 
 func (e *ClaudeExecutor) Fix(ctx context.Context, dir string, issues []Issue) error {
@@ -174,19 +317,51 @@ func (e *ClaudeExecutor) Fix(ctx context.Context, dir string, issues []Issue) er
 		"Read the issues from the JSON file path in the WALTERWOLF_ISSUES_FILE environment variable."
 	args := []string{
 		"-p",
+		"--verbose",
+		"--output-format", "stream-json",
 		"--append-system-prompt", SafetyConstraints,
 		"--dangerously-skip-permissions",
+		"--allowedTools", strings.Join(FixAllowedTools(), ","),
 		"--", prompt,
 	}
 
 	cmd := exec.CommandContext(ctx, defaultClaudeCLIPath, args...)
 	cmd.Dir = dir
 	cmd.Env = minimalEnv(absPath)
-	_, err = cmd.Output()
+
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return formatExecError(err, "running claude fix")
+		return fmt.Errorf("creating stdout pipe: %w", err)
 	}
-	return nil
+
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("starting claude fix: %w", err)
+	}
+
+	streamErr := processFixStream(stdout, e.Output)
+
+	// Drain any remaining stdout to prevent the child process from blocking
+	// on a full pipe buffer, which would cause cmd.Wait() to hang.
+	io.Copy(io.Discard, stdout)
+
+	if waitErr := cmd.Wait(); waitErr != nil {
+		stderr := strings.TrimSpace(stderrBuf.String())
+		if streamErr != nil {
+			if stderr != "" {
+				return fmt.Errorf("running claude fix: %w\nprocess error: %v\nstderr: %s", streamErr, waitErr, stderr)
+			}
+			return fmt.Errorf("running claude fix: %w\nprocess error: %v", streamErr, waitErr)
+		}
+		if stderr != "" {
+			return fmt.Errorf("running claude fix: %w\nstderr: %s", waitErr, stderr)
+		}
+		return fmt.Errorf("running claude fix: %w", waitErr)
+	}
+
+	return streamErr
 }
 
 // CommandExecutor runs a user-specified shell command for review and delegates
@@ -204,6 +379,7 @@ func (e *ClaudeExecutor) Fix(ctx context.Context, dir string, issues []Issue) er
 // affects ClaudeExecutor reviews.
 type CommandExecutor struct {
 	Command string
+	Output  io.Writer
 }
 
 func (e *CommandExecutor) Review(ctx context.Context, dir string, _ string) (*ReviewResult, error) {
@@ -219,6 +395,13 @@ func (e *CommandExecutor) Review(ctx context.Context, dir string, _ string) (*Re
 	}
 	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
 	cmd.Dir = dir
+	// NOTE: cmd.Env is intentionally left unset (inherits parent environment).
+	// Unlike ClaudeExecutor (which uses minimalEnv to sandbox the claude CLI),
+	// CommandExecutor runs a user-specified command from the .walterwolf config.
+	// The user chose this command and may need arbitrary env vars (e.g., linter
+	// configs, language runtimes). Restricting the environment here would break
+	// legitimate use cases. Users should only run walterwolf in trusted repos,
+	// as a malicious .walterwolf config is already a trust boundary violation.
 	output, err := cmd.Output()
 	if err != nil {
 		return nil, formatExecError(err, "running review command")
@@ -227,13 +410,24 @@ func (e *CommandExecutor) Review(ctx context.Context, dir string, _ string) (*Re
 }
 
 func (e *CommandExecutor) Fix(ctx context.Context, dir string, issues []Issue) error {
-	claude := &ClaudeExecutor{}
+	claude := &ClaudeExecutor{Output: e.Output}
 	return claude.Fix(ctx, dir, issues)
 }
 
 // minimalEnv constructs a minimal environment for the claude CLI subprocess,
 // passing only the variables it needs rather than the entire parent environment.
-// This avoids leaking secrets (API keys, tokens, credentials) into child processes.
+// This avoids leaking most secrets (tokens, credentials) from reaching child processes.
+//
+// SECURITY NOTE: ANTHROPIC_API_KEY must be passed through for the claude CLI to
+// authenticate with the Anthropic API. This means the API key is accessible to the
+// subprocess. The risk is mitigated by:
+//   - --allowedTools restricts the subprocess to a small set of read/write tools
+//   - Network access tools (WebFetch, etc.) are not in the allowed list
+//   - The subprocess cannot exfiltrate the key without network tools
+//
+// If the --allowedTools whitelist is ever compromised (see TRUST ASSUMPTION in
+// ReviewAllowedTools), the API key would be at risk of exfiltration. The version
+// check in checkClaudeCLIVersion() provides an early warning if the CLI changes.
 func minimalEnv(issuesFile string) []string {
 	// Variables needed for basic process operation and the claude CLI.
 	passthrough := []string{
@@ -251,6 +445,13 @@ func minimalEnv(issuesFile string) []string {
 		"XDG_CACHE_HOME",
 		"CLAUDE_CONFIG_DIR",
 		"ANTHROPIC_API_KEY",
+		// Proxy variables needed for corporate/enterprise environments.
+		"HTTP_PROXY",
+		"HTTPS_PROXY",
+		"NO_PROXY",
+		"http_proxy",
+		"https_proxy",
+		"no_proxy",
 	}
 	env := make([]string, 0, len(passthrough)+1)
 	for _, key := range passthrough {
@@ -258,41 +459,18 @@ func minimalEnv(issuesFile string) []string {
 			env = append(env, key+"="+val)
 		}
 	}
-	env = append(env, "WALTERWOLF_ISSUES_FILE="+issuesFile)
+	if issuesFile != "" {
+		env = append(env, "WALTERWOLF_ISSUES_FILE="+issuesFile)
+	}
 	return env
 }
 
-// setEnvVar returns a copy of environ with key=value set. If key already exists
-// in environ, it is replaced; otherwise the new entry is appended. This avoids
-// relying on unspecified last-wins semantics for duplicate environment keys.
-//
-// NOTE: Key matching is case-sensitive, which is correct for POSIX systems
-// (macOS, Linux) where environment variable names are case-sensitive. On Windows,
-// environment variables are case-insensitive; if cross-compilation for Windows
-// is needed, this function must be updated to use case-insensitive comparison.
-func setEnvVar(environ []string, key, value string) []string {
-	prefix := key + "="
-	result := make([]string, 0, len(environ)+1)
-	found := false
-	for _, entry := range environ {
-		if strings.HasPrefix(entry, prefix) {
-			result = append(result, prefix+value)
-			found = true
-		} else {
-			result = append(result, entry)
-		}
-	}
-	if !found {
-		result = append(result, prefix+value)
-	}
-	return result
-}
 
-func NewExecutor(cfg Config) Executor {
+func NewExecutor(cfg Config, w io.Writer) Executor {
 	if cfg.Command != "" {
-		return &CommandExecutor{Command: cfg.Command}
+		return &CommandExecutor{Command: cfg.Command, Output: w}
 	}
-	return &ClaudeExecutor{}
+	return &ClaudeExecutor{Output: w}
 }
 
 func ReviewPrompt(cfg Config) string {

@@ -27,7 +27,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	executor := NewExecutor(cfg)
+	executor := NewExecutor(cfg, os.Stdout)
 	prompt := ReviewPrompt(cfg)
 	w := os.Stdout
 

@@ -180,6 +180,11 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 		}
 		lastResult = result
 
+		// A review is "clean" when it has no critical or serious issues.
+		// Minor and info issues are reported but do not block the loop.
+		// This definition is consistent with IsClean(), the final
+		// report-only pass, and runOnce.
+		cs := result.CriticalAndSerious()
 		clean := result.IsClean()
 		ls.emitReviewDone(iteration, result, clean)
 		if err := ew.writeErr(); err != nil {
@@ -218,29 +223,6 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 			continue
 		}
 
-		// Fix critical and serious issues
-		cs := result.CriticalAndSerious()
-		if len(cs) == 0 {
-			// Only minor/info issues remain — treat as clean since there is
-			// nothing actionable to fix, avoiding wasted iterations.
-			consecutiveClean++
-			if consecutiveClean >= ConsecutiveCleanNeeded {
-				if !opts.JSON {
-					PrintCleanReview(ls.w, true)
-				}
-				ls.emitDone(true, iteration)
-				if err := ew.writeErr(); err != nil {
-					return LoopResult{TotalIterations: iteration, Error: err}
-				}
-				return LoopResult{
-					TotalIterations: iteration,
-					FinalResult:     result,
-					Clean:           true,
-				}
-			}
-			continue
-		}
-
 		ls.emitFixStart(iteration, len(cs))
 
 		if err := opts.Executor.Fix(ctx, opts.Dir, cs); err != nil {
@@ -272,7 +254,9 @@ func RunLoop(ctx context.Context, opts LoopOptions) LoopResult {
 	}
 	lastResult = result
 
-	if result.IsClean() {
+	// Use the same clean definition as the main loop: no critical/serious issues.
+	clean := result.IsClean()
+	if clean {
 		if !opts.JSON {
 			PrintCleanReview(ls.w, true)
 		}
@@ -317,6 +301,7 @@ func runOnce(ctx context.Context, opts LoopOptions) LoopResult {
 		return LoopResult{TotalIterations: 1, Error: err}
 	}
 
+	// Use the same clean definition as RunLoop: no critical/serious issues.
 	clean := result.IsClean()
 	ls.emitReviewDone(1, result, clean)
 
@@ -372,13 +357,24 @@ func runOnce(ctx context.Context, opts LoopOptions) LoopResult {
 	}
 
 	ls.emitFixDone(1)
-	ls.emitDone(false, 1)
+
+	// Re-run review after fix so FinalResult reflects the post-fix state.
+	// Without this, consumers of FinalResult would see stale pre-fix issues.
+	ls.emitReviewStart(2, 2)
+	postFixResult, err := opts.Executor.Review(ctx, opts.Dir, opts.Prompt)
+	if err != nil {
+		ls.emitReviewError(2, err)
+		return LoopResult{TotalIterations: 2, Error: err}
+	}
+	postFixClean := postFixResult.IsClean()
+	ls.emitReviewDone(2, postFixResult, postFixClean)
+	ls.emitDone(postFixClean, 2)
 	if err := ew.writeErr(); err != nil {
-		return LoopResult{TotalIterations: 1, Error: err}
+		return LoopResult{TotalIterations: 2, Error: err}
 	}
 	return LoopResult{
-		TotalIterations: 1,
-		FinalResult:     result,
-		Clean:           false,
+		TotalIterations: 2,
+		FinalResult:     postFixResult,
+		Clean:           postFixClean,
 	}
 }

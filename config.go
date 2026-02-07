@@ -32,7 +32,7 @@ func LoadConfig(dir string) (Config, error) {
 		return cfg, err
 	}
 	if cfg.Command != "" && cfg.Prompt != "" {
-		fmt.Fprintf(os.Stderr, "Warning: both 'command' and 'prompt' are set in %s; 'prompt' is ignored when 'command' is set\n", configFileName)
+		fmt.Fprintf(os.Stderr, "Warning: both 'command' and 'prompt' are set in %s; 'prompt' is ignored for review when 'command' is set (it is still used for the fix step)\n", configFileName)
 	}
 	return cfg, nil
 }

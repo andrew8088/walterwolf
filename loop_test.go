@@ -176,7 +176,8 @@ func TestLoop_ExhaustedIterationsReportOnly(t *testing.T) {
 
 func TestLoop_RunOnce_Dirty(t *testing.T) {
 	mock := &mockExecutor{
-		reviewResults: []*ReviewResult{dirtyResult()},
+		// First review finds issues, fix runs, second review confirms post-fix state
+		reviewResults: []*ReviewResult{dirtyResult(), cleanResult()},
 	}
 	var buf bytes.Buffer
 	result := RunLoop(context.Background(), LoopOptions{
@@ -187,17 +188,17 @@ func TestLoop_RunOnce_Dirty(t *testing.T) {
 		RunOnce:  true,
 	})
 
-	if result.Clean {
-		t.Error("expected dirty result")
+	if !result.Clean {
+		t.Error("expected clean result after post-fix review")
 	}
-	if mock.reviewCalls != 1 {
-		t.Errorf("expected 1 review call, got %d", mock.reviewCalls)
+	if mock.reviewCalls != 2 {
+		t.Errorf("expected 2 review calls (initial + post-fix), got %d", mock.reviewCalls)
 	}
 	if mock.fixCalls != 1 {
 		t.Errorf("expected 1 fix call, got %d", mock.fixCalls)
 	}
-	if result.TotalIterations != 1 {
-		t.Errorf("expected 1 iteration, got %d", result.TotalIterations)
+	if result.TotalIterations != 2 {
+		t.Errorf("expected 2 iterations, got %d", result.TotalIterations)
 	}
 }
 

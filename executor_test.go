@@ -1,12 +1,13 @@
 package main
 
 import (
+	"io"
 	"testing"
 )
 
 func TestNewExecutor_DefaultClaude(t *testing.T) {
 	cfg := Config{}
-	exec := NewExecutor(cfg)
+	exec := NewExecutor(cfg, io.Discard)
 	if _, ok := exec.(*ClaudeExecutor); !ok {
 		t.Errorf("expected *ClaudeExecutor, got %T", exec)
 	}
@@ -14,7 +15,7 @@ func TestNewExecutor_DefaultClaude(t *testing.T) {
 
 func TestNewExecutor_CustomCommand(t *testing.T) {
 	cfg := Config{Command: "golangci-lint run"}
-	exec := NewExecutor(cfg)
+	exec := NewExecutor(cfg, io.Discard)
 	if _, ok := exec.(*CommandExecutor); !ok {
 		t.Errorf("expected *CommandExecutor, got %T", exec)
 	}
