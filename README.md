@@ -2,7 +2,9 @@
 
 ![walterwolf](ww.jpg)
 
-Automated code review and fix tool powered by Claude CLI.
+walterwolf is a command line utility that runs claude in a loop, doing a code review and fixing the items it finds in each iteration. It runs for 5 iterations or until there are 2 clean consecutive runs.
+
+This is useful as a command line utility to force a clear, unbiased, unrushed context for each iteration to get the best criticisms and the best fixes. You can call it from a skill and get similar results though.
 
 ## Usage
 
