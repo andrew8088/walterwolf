@@ -1,0 +1,23 @@
+README.md
+  2d1e31a3a1f24872 1-32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.1.3",
+  "base_commit_sha": "a6d0f34beabe4e0bc8214bc2c19b01f007a3cbbe",
+  "prompts": {
+    "2d1e31a3a1f24872": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "d03016f3-521f-4e90-9f77-8ff28d31cdf2",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "Greggory Caines <gregg@caines.ca>",
+      "messages": [],
+      "total_additions": 32,
+      "total_deletions": 0,
+      "accepted_lines": 32,
+      "overriden_lines": 0
+    }
+  }
+}
