@@ -1,0 +1,23 @@
+go.mod
+  3caba06a7a7c7d19 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.1.4",
+  "base_commit_sha": "b3d94540009d7161adbc94ed2456c88e9d334905",
+  "prompts": {
+    "3caba06a7a7c7d19": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5c2e5954-4631-4f35-ab10-f2582bac123a",
+        "model": "claude-opus-4-6"
+      },
+      "human_author": "Andrew Burgess <andrew@burgess.io>",
+      "messages": [],
+      "total_additions": 1,
+      "total_deletions": 1,
+      "accepted_lines": 1,
+      "overriden_lines": 0
+    }
+  }
+}
